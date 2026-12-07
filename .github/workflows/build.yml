@@ -1,0 +1,834 @@
+# Samsung Druck – baut die Android-App und stellt sie unter "Releases" zum Download bereit.
+name: Samsung Druck App bauen
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Java einrichten
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Gradle einrichten
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Projekt-Dateien erzeugen
+        run: |
+          mkdir -p app/src/main/java/ch/maier/druck
+          cat > settings.gradle <<'ENDE_DER_DATEI'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "SamsungDruck"
+          include ':app'
+          ENDE_DER_DATEI
+          cat > build.gradle <<'ENDE_DER_DATEI'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          ENDE_DER_DATEI
+          cat > gradle.properties <<'ENDE_DER_DATEI'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=false
+          ENDE_DER_DATEI
+          cat > app/build.gradle <<'ENDE_DER_DATEI'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'ch.maier.druck'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'ch.maier.druck'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          ENDE_DER_DATEI
+          cat > app/src/main/AndroidManifest.xml <<'ENDE_DER_DATEI'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+              <application
+                  android:label="Samsung Druck"
+                  android:icon="@android:drawable/ic_menu_send"
+                  android:theme="@android:style/Theme.Material.Light.DarkActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="application/pdf" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="application/pdf" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          ENDE_DER_DATEI
+          cat > app/src/main/java/ch/maier/druck/MainActivity.java <<'ENDE_DER_DATEI'
+          package ch.maier.druck;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.database.Cursor;
+          import android.graphics.Bitmap;
+          import android.graphics.Color;
+          import android.graphics.Matrix;
+          import android.graphics.Typeface;
+          import android.graphics.pdf.PdfRenderer;
+          import android.net.ConnectivityManager;
+          import android.net.LinkAddress;
+          import android.net.LinkProperties;
+          import android.net.Network;
+          import android.net.Uri;
+          import android.net.nsd.NsdManager;
+          import android.net.nsd.NsdServiceInfo;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.OpenableColumns;
+          import android.text.InputType;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.CheckBox;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.RadioButton;
+          import android.widget.RadioGroup;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.io.BufferedOutputStream;
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.DatagramPacket;
+          import java.net.DatagramSocket;
+          import java.net.Inet4Address;
+          import java.net.InetAddress;
+          import java.net.InetSocketAddress;
+          import java.net.NetworkInterface;
+          import java.net.Socket;
+          import java.nio.charset.StandardCharsets;
+          import java.util.Collections;
+          import java.util.HashSet;
+          import java.util.Locale;
+          import java.util.Set;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.TimeUnit;
+
+          public class MainActivity extends Activity {
+
+              private static final int REQ_PDF = 1;
+              private static final int PORT = 9100;
+
+              private SharedPreferences prefs;
+              private String printerIp = "";
+              private String printerName = "";
+              private File pdfFile;
+
+              private TextView printerLabel;
+              private TextView fileLabel;
+              private TextView logView;
+              private LinearLayout foundList;
+              private EditText ipEdit;
+              private EditText copiesEdit;
+              private CheckBox duplexBox;
+              private RadioButton modeDirect;
+              private RadioButton modeImage;
+              private Button printBtn;
+              private Button searchBtn;
+
+              private final Set<String> foundIps = Collections.synchronizedSet(new HashSet<>());
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private NsdManager nsd;
+              private NsdManager.DiscoveryListener nsdListener;
+
+              // ---------------------------------------------------------------- UI
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  prefs = getSharedPreferences("cfg", MODE_PRIVATE);
+                  printerIp = prefs.getString("ip", "");
+                  printerName = prefs.getString("name", "");
+                  buildUi();
+                  updatePrinterLabel();
+                  handleIntent(getIntent());
+                  if (printerIp.isEmpty()) {
+                      search();
+                  }
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  handleIntent(intent);
+              }
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+
+              private TextView heading(String s) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(18);
+                  t.setTypeface(Typeface.DEFAULT_BOLD);
+                  t.setPadding(0, dp(18), 0, dp(6));
+                  return t;
+              }
+
+              private Button button(String s) {
+                  Button b = new Button(this);
+                  b.setText(s);
+                  b.setAllCaps(false);
+                  b.setTextSize(16);
+                  return b;
+              }
+
+              private void buildUi() {
+                  ScrollView scroll = new ScrollView(this);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(dp(16), dp(8), dp(16), dp(24));
+                  scroll.addView(root);
+
+                  root.addView(heading("1. Drucker"));
+                  printerLabel = new TextView(this);
+                  printerLabel.setTextSize(16);
+                  root.addView(printerLabel);
+
+                  searchBtn = button("Drucker im WLAN suchen");
+                  searchBtn.setOnClickListener(v -> search());
+                  root.addView(searchBtn);
+
+                  foundList = new LinearLayout(this);
+                  foundList.setOrientation(LinearLayout.VERTICAL);
+                  root.addView(foundList);
+
+                  LinearLayout ipRow = new LinearLayout(this);
+                  ipRow.setOrientation(LinearLayout.HORIZONTAL);
+                  ipEdit = new EditText(this);
+                  ipEdit.setHint("oder IP eingeben, z. B. 192.168.1.50");
+                  ipEdit.setInputType(InputType.TYPE_CLASS_TEXT);
+                  ipEdit.setText(printerIp);
+                  ipRow.addView(ipEdit, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+                  Button ipBtn = button("OK");
+                  ipBtn.setOnClickListener(v -> {
+                      String ip = ipEdit.getText().toString().trim();
+                      if (!ip.isEmpty()) {
+                          setPrinter(ip, "Drucker (manuell)");
+                      }
+                  });
+                  ipRow.addView(ipBtn);
+                  root.addView(ipRow);
+
+                  root.addView(heading("2. PDF"));
+                  fileLabel = new TextView(this);
+                  fileLabel.setText("Noch keine PDF gewählt.\nTipp: In jeder App „Teilen“ → „Samsung Druck“.");
+                  fileLabel.setTextSize(16);
+                  root.addView(fileLabel);
+                  Button pickBtn = button("PDF auswählen");
+                  pickBtn.setOnClickListener(v -> pickPdf());
+                  root.addView(pickBtn);
+
+                  root.addView(heading("3. Einstellungen"));
+                  LinearLayout copyRow = new LinearLayout(this);
+                  copyRow.setOrientation(LinearLayout.HORIZONTAL);
+                  copyRow.setGravity(Gravity.CENTER_VERTICAL);
+                  TextView cl = new TextView(this);
+                  cl.setText("Anzahl Kopien: ");
+                  cl.setTextSize(16);
+                  copyRow.addView(cl);
+                  copiesEdit = new EditText(this);
+                  copiesEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
+                  copiesEdit.setText("1");
+                  copiesEdit.setEms(3);
+                  copyRow.addView(copiesEdit);
+                  root.addView(copyRow);
+
+                  duplexBox = new CheckBox(this);
+                  duplexBox.setText("Beidseitig drucken (Duplex)");
+                  duplexBox.setChecked(prefs.getBoolean("duplex", false));
+                  root.addView(duplexBox);
+
+                  RadioGroup modes = new RadioGroup(this);
+                  modeDirect = new RadioButton(this);
+                  modeDirect.setId(View.generateViewId());
+                  modeDirect.setText("Direkt als PDF (schnell, beste Qualität)");
+                  modeImage = new RadioButton(this);
+                  modeImage.setId(View.generateViewId());
+                  modeImage.setText("Als Bild (wenn „Direkt“ nichts oder Fehlerseite druckt)");
+                  modes.addView(modeDirect);
+                  modes.addView(modeImage);
+                  if (prefs.getBoolean("image", false)) {
+                      modeImage.setChecked(true);
+                  } else {
+                      modeDirect.setChecked(true);
+                  }
+                  root.addView(modes);
+
+                  printBtn = button("DRUCKEN");
+                  printBtn.setTextSize(22);
+                  printBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                  printBtn.setOnClickListener(v -> print());
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, dp(72));
+                  lp.topMargin = dp(16);
+                  root.addView(printBtn, lp);
+
+                  logView = new TextView(this);
+                  logView.setPadding(0, dp(12), 0, 0);
+                  logView.setTextSize(14);
+                  root.addView(logView);
+
+                  setContentView(scroll);
+              }
+
+              private void log(String s) {
+                  ui.post(() -> logView.setText(s + "\n" + logView.getText()));
+              }
+
+              private void toast(String s) {
+                  Toast.makeText(this, s, Toast.LENGTH_LONG).show();
+              }
+
+              private void updatePrinterLabel() {
+                  if (printerIp.isEmpty()) {
+                      printerLabel.setText("Noch kein Drucker gewählt.");
+                  } else {
+                      printerLabel.setText("Gewählt: " + printerName + "\nIP: " + printerIp);
+                  }
+              }
+
+              private void setPrinter(String ip, String name) {
+                  printerIp = ip;
+                  printerName = name;
+                  prefs.edit().putString("ip", ip).putString("name", name).apply();
+                  ipEdit.setText(ip);
+                  updatePrinterLabel();
+                  log("Drucker gewählt: " + name + " (" + ip + ")");
+              }
+
+              // ---------------------------------------------------------------- PDF holen
+
+              private void pickPdf() {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("application/pdf");
+                  startActivityForResult(i, REQ_PDF);
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == REQ_PDF && resultCode == RESULT_OK && data != null && data.getData() != null) {
+                      loadPdf(data.getData());
+                  }
+              }
+
+              @SuppressWarnings("deprecation")
+              private void handleIntent(Intent intent) {
+                  if (intent == null) return;
+                  Uri u = null;
+                  if (Intent.ACTION_SEND.equals(intent.getAction())) {
+                      u = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+                  } else if (Intent.ACTION_VIEW.equals(intent.getAction())) {
+                      u = intent.getData();
+                  }
+                  if (u != null) {
+                      loadPdf(u);
+                  }
+              }
+
+              private void loadPdf(Uri u) {
+                  final String name = displayName(u);
+                  fileLabel.setText("Lade " + name + " …");
+                  new Thread(() -> {
+                      try {
+                          File f = new File(getCacheDir(), "druck.pdf");
+                          try (InputStream in = getContentResolver().openInputStream(u);
+                               OutputStream out = new FileOutputStream(f)) {
+                              if (in == null) throw new IOException("Datei nicht lesbar");
+                              byte[] b = new byte[65536];
+                              int r;
+                              while ((r = in.read(b)) > 0) out.write(b, 0, r);
+                          }
+                          pdfFile = f;
+                          int pages = countPages(f);
+                          ui.post(() -> fileLabel.setText("📄 " + name + "\n" + pages + " Seite(n), "
+                                  + (f.length() / 1024) + " KB"));
+                      } catch (Exception e) {
+                          pdfFile = null;
+                          ui.post(() -> fileLabel.setText("Fehler beim Laden: " + e.getMessage()));
+                      }
+                  }).start();
+              }
+
+              private int countPages(File f) {
+                  try (ParcelFileDescriptor pfd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
+                       PdfRenderer r = new PdfRenderer(pfd)) {
+                      return r.getPageCount();
+                  } catch (Exception e) {
+                      return 0;
+                  }
+              }
+
+              private String displayName(Uri u) {
+                  String n = "Dokument.pdf";
+                  try (Cursor c = getContentResolver().query(u, null, null, null, null)) {
+                      if (c != null && c.moveToFirst()) {
+                          int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                          if (idx >= 0 && c.getString(idx) != null) n = c.getString(idx);
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  return n;
+              }
+
+              // ---------------------------------------------------------------- Drucker suchen
+
+              private void search() {
+                  foundIps.clear();
+                  foundList.removeAllViews();
+                  searchBtn.setEnabled(false);
+                  log("Suche Drucker im Netz …");
+                  startNsd();
+                  new Thread(this::scanSubnet).start();
+              }
+
+              private void addFound(String ip, String name) {
+                  if (ip == null || !foundIps.add(ip)) return;
+                  ui.post(() -> {
+                      Button b = button("🖨  " + name + "\n" + ip);
+                      b.setOnClickListener(v -> setPrinter(ip, name));
+                      foundList.addView(b);
+                      log("Gefunden: " + name + " (" + ip + ")");
+                      if (printerIp.isEmpty() || name.toLowerCase(Locale.ROOT).contains("samsung")
+                              && !printerName.toLowerCase(Locale.ROOT).contains("samsung")) {
+                          setPrinter(ip, name);
+                      }
+                  });
+              }
+
+              private void startNsd() {
+                  try {
+                      nsd = (NsdManager) getSystemService(Context.NSD_SERVICE);
+                      nsdListener = new NsdManager.DiscoveryListener() {
+                          @Override public void onStartDiscoveryFailed(String t, int e) { }
+                          @Override public void onStopDiscoveryFailed(String t, int e) { }
+                          @Override public void onDiscoveryStarted(String t) { }
+                          @Override public void onDiscoveryStopped(String t) { }
+                          @Override public void onServiceLost(NsdServiceInfo s) { }
+
+                          @Override
+                          public void onServiceFound(NsdServiceInfo s) {
+                              try {
+                                  nsd.resolveService(s, new NsdManager.ResolveListener() {
+                                      @Override public void onResolveFailed(NsdServiceInfo i, int e) { }
+
+                                      @SuppressWarnings("deprecation")
+                                      @Override
+                                      public void onServiceResolved(NsdServiceInfo i) {
+                                          InetAddress h = i.getHost();
+                                          if (h instanceof Inet4Address) {
+                                              addFound(h.getHostAddress(), i.getServiceName());
+                                          }
+                                      }
+                                  });
+                              } catch (Exception ignored) {
+                              }
+                          }
+                      };
+                      nsd.discoverServices("_pdl-datastream._tcp", NsdManager.PROTOCOL_DNS_SD, nsdListener);
+                      ui.postDelayed(() -> {
+                          try {
+                              nsd.stopServiceDiscovery(nsdListener);
+                          } catch (Exception ignored) {
+                          }
+                      }, 10000);
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              private byte[] localIpv4() {
+                  try {
+                      ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                      Network n = cm.getActiveNetwork();
+                      LinkProperties lp = n == null ? null : cm.getLinkProperties(n);
+                      if (lp != null) {
+                          for (LinkAddress la : lp.getLinkAddresses()) {
+                              if (la.getAddress() instanceof Inet4Address) return la.getAddress().getAddress();
+                          }
+                      }
+                      for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                          if (!ni.isUp() || ni.isLoopback()) continue;
+                          for (InetAddress a : Collections.list(ni.getInetAddresses())) {
+                              if (a instanceof Inet4Address) return a.getAddress();
+                          }
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  return null;
+              }
+
+              private void scanSubnet() {
+                  byte[] me = localIpv4();
+                  if (me == null) {
+                      log("Keine WLAN-Verbindung gefunden. Bitte mit dem WLAN verbinden.");
+                      ui.post(() -> searchBtn.setEnabled(true));
+                      return;
+                  }
+                  String base = (me[0] & 0xff) + "." + (me[1] & 0xff) + "." + (me[2] & 0xff) + ".";
+                  log("Durchsuche " + base + "1–254 …");
+                  ExecutorService ex = Executors.newFixedThreadPool(48);
+                  for (int i = 1; i < 255; i++) {
+                      final String ip = base + i;
+                      ex.submit(() -> {
+                          try (Socket s = new Socket()) {
+                              s.connect(new InetSocketAddress(ip, PORT), 600);
+                          } catch (Exception e) {
+                              return;
+                          }
+                          String name = snmpName(ip);
+                          addFound(ip, name != null ? name : "Netzwerkdrucker");
+                      });
+                  }
+                  ex.shutdown();
+                  try {
+                      ex.awaitTermination(40, TimeUnit.SECONDS);
+                  } catch (InterruptedException ignored) {
+                  }
+                  ui.postDelayed(() -> {
+                      searchBtn.setEnabled(true);
+                      if (foundIps.isEmpty()) {
+                          log("Kein Drucker gefunden. Ist der Drucker eingeschaltet und im selben Netz? "
+                                  + "IP steht im Druckermenü (Netzwerk → TCP/IP) oder auf dem Netzwerk-Konfigurationsbericht.");
+                      } else {
+                          log("Suche fertig.");
+                      }
+                  }, 1500);
+              }
+
+              /** Fragt per SNMP (Community "public") die Gerätebeschreibung ab, z. B. "Samsung CLX-6260 Series". */
+              private String snmpName(String ip) {
+                  byte[] req = {
+                          0x30, 0x26, 0x02, 0x01, 0x00, 0x04, 0x06, 'p', 'u', 'b', 'l', 'i', 'c',
+                          (byte) 0xa0, 0x19, 0x02, 0x01, 0x01, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00,
+                          0x30, 0x0e, 0x30, 0x0c, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00,
+                          0x05, 0x00};
+                  byte[] oid = {0x2b, 0x06, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00};
+                  try (DatagramSocket ds = new DatagramSocket()) {
+                      ds.setSoTimeout(1500);
+                      InetAddress a = InetAddress.getByName(ip);
+                      ds.send(new DatagramPacket(req, req.length, a, 161));
+                      byte[] buf = new byte[1500];
+                      DatagramPacket resp = new DatagramPacket(buf, buf.length);
+                      ds.receive(resp);
+                      int n = resp.getLength();
+                      for (int i = 0; i + oid.length < n; i++) {
+                          boolean match = true;
+                          for (int k = 0; k < oid.length; k++) {
+                              if (buf[i + k] != oid[k]) { match = false; break; }
+                          }
+                          if (!match) continue;
+                          int p = i + oid.length;
+                          if (buf[p] != 0x04) return null;
+                          p++;
+                          int len = buf[p] & 0xff;
+                          p++;
+                          if (len == 0x81) {
+                              len = buf[p] & 0xff;
+                              p++;
+                          } else if (len == 0x82) {
+                              len = ((buf[p] & 0xff) << 8) | (buf[p + 1] & 0xff);
+                              p += 2;
+                          }
+                          if (p + len > n) return null;
+                          String s = new String(buf, p, len, StandardCharsets.ISO_8859_1).trim();
+                          int semi = s.indexOf(';');
+                          if (semi > 0) s = s.substring(0, semi).trim();
+                          return s.isEmpty() ? null : s;
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  return null;
+              }
+
+              // ---------------------------------------------------------------- Drucken
+
+              private void print() {
+                  if (printerIp.isEmpty()) {
+                      toast("Bitte zuerst einen Drucker wählen.");
+                      return;
+                  }
+                  if (pdfFile == null || !pdfFile.exists()) {
+                      toast("Bitte zuerst eine PDF wählen.");
+                      return;
+                  }
+                  int copies = 1;
+                  try {
+                      copies = Math.max(1, Math.min(99, Integer.parseInt(copiesEdit.getText().toString().trim())));
+                  } catch (Exception ignored) {
+                  }
+                  final int c = copies;
+                  final boolean duplex = duplexBox.isChecked();
+                  final boolean asImage = modeImage.isChecked();
+                  prefs.edit().putBoolean("duplex", duplex).putBoolean("image", asImage).apply();
+                  printBtn.setEnabled(false);
+                  log("Sende an " + printerIp + " …");
+                  new Thread(() -> {
+                      try {
+                          if (asImage) {
+                              sendAsImage(c, duplex);
+                          } else {
+                              sendDirect(c, duplex);
+                          }
+                          log("✅ Fertig – Auftrag an den Drucker gesendet.");
+                      } catch (Exception e) {
+                          log("❌ Fehler: " + e.getMessage());
+                      } finally {
+                          ui.post(() -> printBtn.setEnabled(true));
+                      }
+                  }).start();
+              }
+
+              private static final String UEL = "\u001b%-12345X";
+
+              private String pjlStart(String language, int copies, boolean duplex) {
+                  StringBuilder sb = new StringBuilder();
+                  sb.append(UEL).append("@PJL\r\n");
+                  sb.append("@PJL JOB NAME = \"Handy\"\r\n");
+                  if (copies > 1) sb.append("@PJL SET COPIES = ").append(copies).append("\r\n");
+                  sb.append("@PJL SET DUPLEX = ").append(duplex ? "ON" : "OFF").append("\r\n");
+                  if (duplex) sb.append("@PJL SET BINDING = LONGEDGE\r\n");
+                  sb.append("@PJL ENTER LANGUAGE = ").append(language).append("\r\n");
+                  return sb.toString();
+              }
+
+              private String pjlEnd() {
+                  return UEL + "@PJL EOJ NAME = \"Handy\"\r\n" + UEL;
+              }
+
+              private Socket openPrinter() throws IOException {
+                  Socket s = new Socket();
+                  try {
+                      s.connect(new InetSocketAddress(printerIp, PORT), 6000);
+                  } catch (IOException e) {
+                      s.close();
+                      throw new IOException("Drucker unter " + printerIp + " nicht erreichbar. Eingeschaltet? Gleiches Netz?");
+                  }
+                  return s;
+              }
+
+              private void closePrinter(Socket s) {
+                  try {
+                      s.shutdownOutput();
+                      s.setSoTimeout(3000);
+                      s.getInputStream().read();
+                  } catch (Exception ignored) {
+                  }
+                  try {
+                      s.close();
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              /** Schickt die PDF unverändert – der CLX-6260 versteht PDF 1.7 selbst. */
+              private void sendDirect(int copies, boolean duplex) throws IOException {
+                  Socket s = openPrinter();
+                  try {
+                      OutputStream out = new BufferedOutputStream(s.getOutputStream(), 65536);
+                      out.write(pjlStart("PDF", copies, duplex).getBytes(StandardCharsets.US_ASCII));
+                      try (InputStream in = new FileInputStream(pdfFile)) {
+                          byte[] b = new byte[65536];
+                          int r;
+                          long sent = 0;
+                          while ((r = in.read(b)) > 0) {
+                              out.write(b, 0, r);
+                              sent += r;
+                          }
+                          log("PDF gesendet (" + (sent / 1024) + " KB)");
+                      }
+                      out.write(pjlEnd().getBytes(StandardCharsets.US_ASCII));
+                      out.flush();
+                  } finally {
+                      closePrinter(s);
+                  }
+              }
+
+              /** Rechnet jede Seite als Bild und schickt sie als PostScript – klappt auch mit "schwierigen" PDFs. */
+              private void sendAsImage(int copies, boolean duplex) throws IOException {
+                  Socket s = openPrinter();
+                  try (ParcelFileDescriptor pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY);
+                       PdfRenderer r = new PdfRenderer(pfd)) {
+                      OutputStream out = new BufferedOutputStream(s.getOutputStream(), 65536);
+                      int n = r.getPageCount();
+                      StringBuilder h = new StringBuilder();
+                      h.append(pjlStart("POSTSCRIPT", 1, duplex));
+                      h.append("%!PS-Adobe-3.0\n%%Pages: ").append(n).append("\n%%EndComments\n");
+                      h.append("{ << /PageSize [595 842] >> setpagedevice } stopped pop\n");
+                      h.append("{ << /NumCopies ").append(copies).append(" >> setpagedevice } stopped pop\n");
+                      h.append("{ << /Duplex ").append(duplex ? "true" : "false")
+                              .append(" /Tumble false >> setpagedevice } stopped pop\n");
+                      out.write(h.toString().getBytes(StandardCharsets.US_ASCII));
+
+                      for (int i = 0; i < n; i++) {
+                          log("Seite " + (i + 1) + " von " + n + " …");
+                          byte[] jpg;
+                          int w;
+                          int hgt;
+                          try (PdfRenderer.Page p = r.openPage(i)) {
+                              float scale = 200f / 72f;
+                              int bw = Math.max(1, Math.round(p.getWidth() * scale));
+                              int bh = Math.max(1, Math.round(p.getHeight() * scale));
+                              float cap = 2400f / Math.max(bw, bh);
+                              if (cap < 1f) {
+                                  bw = Math.max(1, Math.round(bw * cap));
+                                  bh = Math.max(1, Math.round(bh * cap));
+                              }
+                              Bitmap bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+                              bmp.eraseColor(Color.WHITE);
+                              p.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT);
+                              if (bw > bh) {
+                                  Matrix m = new Matrix();
+                                  m.postRotate(90);
+                                  Bitmap rot = Bitmap.createBitmap(bmp, 0, 0, bw, bh, m, true);
+                                  bmp.recycle();
+                                  bmp = rot;
+                              }
+                              w = bmp.getWidth();
+                              hgt = bmp.getHeight();
+                              ByteArrayOutputStream jb = new ByteArrayOutputStream();
+                              bmp.compress(Bitmap.CompressFormat.JPEG, 88, jb);
+                              bmp.recycle();
+                              jpg = jb.toByteArray();
+                          }
+                          double sc = Math.min(595.0 / w, 842.0 / hgt);
+                          double dw = w * sc;
+                          double dh = hgt * sc;
+                          double x = (595.0 - dw) / 2.0;
+                          double y = (842.0 - dh) / 2.0;
+                          String pg = String.format(Locale.US,
+                                  "%%%%Page: %d %d\nsave\n%.2f %.2f translate\n%.2f %.2f scale\n/DeviceRGB setcolorspace\n"
+                                          + "/Daten currentfile /ASCII85Decode filter def\n"
+                                          + "{ << /ImageType 1 /Width %d /Height %d /BitsPerComponent 8 /Decode [0 1 0 1 0 1]"
+                                          + " /ImageMatrix [%d 0 0 -%d 0 %d] /DataSource Daten /DCTDecode filter >> image"
+                                          + " Daten flushfile } exec\n",
+                                  i + 1, i + 1, x, y, dw, dh, w, hgt, w, hgt, hgt);
+                          out.write(pg.getBytes(StandardCharsets.US_ASCII));
+                          ascii85(jpg, out);
+                          out.write("restore\nshowpage\n".getBytes(StandardCharsets.US_ASCII));
+                      }
+                      out.write("%%EOF\n".getBytes(StandardCharsets.US_ASCII));
+                      out.write(pjlEnd().getBytes(StandardCharsets.US_ASCII));
+                      out.flush();
+                  } finally {
+                      closePrinter(s);
+                  }
+              }
+
+              private static void ascii85(byte[] d, OutputStream o) throws IOException {
+                  byte[] buf = new byte[5];
+                  int col = 0;
+                  int i = 0;
+                  while (i < d.length) {
+                      int n = Math.min(4, d.length - i);
+                      long v = 0;
+                      for (int k = 0; k < 4; k++) {
+                          v = (v << 8) | (k < n ? (d[i + k] & 0xff) : 0);
+                      }
+                      i += n;
+                      if (n == 4 && v == 0) {
+                          o.write('z');
+                          col++;
+                      } else {
+                          for (int k = 4; k >= 0; k--) {
+                              buf[k] = (byte) ('!' + (v % 85));
+                              v /= 85;
+                          }
+                          o.write(buf, 0, n + 1);
+                          col += n + 1;
+                      }
+                      if (col >= 75) {
+                          o.write('\n');
+                          col = 0;
+                      }
+                  }
+                  o.write('~');
+                  o.write('>');
+                  o.write('\n');
+              }
+          }
+          ENDE_DER_DATEI
+
+      - name: App bauen
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: App als Download bereitstellen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk SamsungDruck.apk
+          gh release create "v${{ github.run_number }}" SamsungDruck.apk --repo "$GITHUB_REPOSITORY" --title "Samsung Druck v${{ github.run_number }}" --notes "Auf dem Handy SamsungDruck.apk antippen und installieren."
+
+      - name: Sicherungskopie
+        uses: actions/upload-artifact@v4
+        with:
+          name: SamsungDruck
+          path: SamsungDruck.apk
